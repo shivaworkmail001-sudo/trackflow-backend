@@ -1,0 +1,1949 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TrackFlow backend: how it was built</title><style>
+:root{--bg:#f7f8fa;--card:#fff;--fg:#1c2430;--mute:#5d6979;--line:#dde2ea;--acc:#1f5fbf;--code:#f0f3f8}
+@media(prefers-color-scheme:dark){:root{--bg:#12161c;--card:#1a2029;--fg:#e4e9f0;--mute:#9aa6b6;--line:#2c3542;--acc:#7fb0ff;--code:#11161e}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,Segoe UI,sans-serif}
+main{max-width:900px;margin:auto;padding:32px 20px 80px}h1{margin:0 0 4px}h2{margin-top:0;font-size:1.35rem}h3{font-size:1.05rem}
+a{color:var(--acc)}.sub{color:var(--mute);margin-top:0}
+section,nav{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:22px 24px;margin:18px 0}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;font:13px/1.5 Consolas,monospace}
+code{font-family:Consolas,monospace;font-size:.92em}.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}th{background:var(--code)}
+details{border:1px solid var(--line);border-radius:8px;margin:8px 0;padding:8px 12px}summary{cursor:pointer;overflow-wrap:anywhere}
+summary span{color:var(--mute);margin-left:10px;font-size:.9rem}
+.flow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.flow span{border:1px solid var(--acc);border-radius:6px;padding:4px 10px;font-weight:600}.flow i{color:var(--mute);font-size:.85rem}
+.ok,.warn,.note{border-left:4px solid;padding:6px 12px;background:var(--code)}.ok{border-color:#2e9e5b}.warn{border-color:#d08a00}.note{border-color:var(--acc)}
+</style></head><body><main>
+<h1>TrackFlow backend: how it was built</h1><p class="sub">Every step, command and file, in simple English.</p>
+<nav><b>Contents</b><ol><li><a href="#overview">What was built</a></li><li><a href="#check">Step 0: Check the computer and plan</a></li><li><a href="#db">Step 0b: Secrets and databases</a></li><li><a href="#structure">How the code is organised</a></li><li><a href="#s1">Step 1: Project setup and database tables</a></li><li><a href="#s2">Step 2: Login, security and errors</a></li><li><a href="#s3">Step 3: Admin features</a></li><li><a href="#s4">Step 4: Driver features and status rules</a></li><li><a href="#s5">Step 5: Demo data and a real run</a></li><li><a href="#s6">Step 6: Docker and documents</a></li><li><a href="#run">Run and try it yourself</a></li><li><a href="#limits">Limits and next steps</a></li></ol></nav><section id="overview"><h2>What was built</h2>
+<p>TrackFlow is the backend of an order tracking system. It is a REST API with two kinds of users.</p>
+<ul><li><b>ADMIN</b> creates orders, assigns drivers, searches orders and sees counts.</li>
+<li><b>DRIVER</b> sees only their own orders and moves them forward.</li></ul>
+<p>Every order follows one path, one step at a time:</p>
+<div class="flow"><span>CREATED</span><i>admin assigns &rarr;</i><span>ASSIGNED</span><i>driver &rarr;</i><span>PICKED_UP</span><i>driver &rarr;</i><span>DELIVERED</span></div>
+<div class="scroll"><table><thead><tr><th>Tool</th><th>What it does here</th></tr></thead><tbody><tr><td>Java 21</td><td>The programming language</td></tr><tr><td>Spring Boot 4.2.1</td><td>Starts the web server and connects all the parts</td></tr><tr><td>Spring Security + JWT</td><td>Checks who is calling and what they may do</td></tr><tr><td>Spring Data JPA (Hibernate)</td><td>Reads and writes database rows as Java objects</td></tr><tr><td>MySQL</td><td>Stores the data</td></tr><tr><td>Flyway</td><td>Creates the database tables from SQL files</td></tr><tr><td>Maven</td><td>Downloads libraries, builds and tests</td></tr><tr><td>JUnit 5 + MockMvc</td><td>Automated tests</td></tr><tr><td>Docker</td><td>Packages the app and database</td></tr></tbody></table></div>
+</section><section id="check"><h2>Step 0: Check the computer and plan</h2>
+<p>Before writing anything, I checked which tools were installed.</p>
+<pre class="cmd">java -version
+mvn -v
+docker --version
+git --version
+Get-Service *mysql*          # PowerShell</pre>
+<div class="scroll"><table><thead><tr><th>Tool</th><th>Result</th></tr></thead><tbody><tr><td>Java</td><td>21.0.9 (Amazon Corretto)</td></tr><tr><td>Maven</td><td>3.9.9</td></tr><tr><td>MySQL</td><td>8.0 running as a Windows service</td></tr><tr><td>Docker</td><td>Not installed at that time (installed later, see docker-setup.html)</td></tr></tbody></table></div>
+
+<p>I then looked up the newest stable Spring Boot version on Maven Central (4.2.1), and showed you a plan with the database tables. You approved it by sending the MySQL login, and chose no changes.</p>
+<h3>Decisions made in the plan</h3>
+<ul>
+<li>JWT uses Spring Security's built-in support, so no extra JWT library is needed.</li>
+<li>Only assigning a driver changes CREATED to ASSIGNED.</li>
+<li>A driver asking for another driver's order gets <b>404</b>, so they cannot tell that it exists.</li>
+<li>Tests run against real MySQL in a separate <code>trackflow_test</code> database.</li>
+</ul></section><section id="db"><h2>Step 0b: Secrets and databases</h2>
+<p>I created the project folder, then <code>.gitignore</code> containing <code>.env</code>, then the <code>.env</code> file. The JWT key and demo password were generated randomly:</p>
+<pre class="cmd">mkdir trackflow-backend
+openssl rand -base64 48      # used as JWT_SECRET
+openssl rand -hex 5          # used inside DEMO_PASSWORD</pre>
+
+<p>Then the two databases, using the MySQL command line program:</p>
+<pre class="cmd">CREATE DATABASE IF NOT EXISTS trackflow;
+CREATE DATABASE IF NOT EXISTS trackflow_test;</pre>
+
+<p class="note">This page never shows the contents of <code>.env</code>. Use <code>.env.example</code> as the template.</p></section><section id="structure"><h2>How the code is organised</h2>
+<p>A request passes through the layers in this order:</p>
+<div class="flow"><span>Security filter</span><i>&rarr;</i><span>Controller</span><i>&rarr;</i><span>Service</span><i>&rarr;</i><span>Repository</span><i>&rarr;</i><span>MySQL</span></div>
+<div class="scroll"><table><thead><tr><th>Folder</th><th>Job</th></tr></thead><tbody><tr><td><code>controller</code></td><td>Receives HTTP requests and returns responses</td></tr><tr><td><code>service</code></td><td>The business rules</td></tr><tr><td><code>repository</code></td><td>Database queries</td></tr><tr><td><code>entity</code></td><td>Java classes that match database tables</td></tr><tr><td><code>dto</code></td><td>The data sent in and out. Entities are never returned</td></tr><tr><td><code>config</code></td><td>Security, CORS and demo data</td></tr><tr><td><code>exception</code></td><td>One error format for everything</td></tr></tbody></table></div>
+
+<p>I did not use Spring Initializr or an IDE wizard. Each file was written directly. The code below is the <b>final</b> version of each file. Click a file name to open it.</p></section><section id="s1"><h2>Step 1: Project setup and database tables</h2>
+<h3>Maven and configuration</h3>
+<p><code>pom.xml</code> lists the libraries. The "starter" libraries each bring a group of related libraries with them.</p>
+<details><summary><code>pom.xml</code><span>libraries and build settings</span></summary><pre>&lt;?xml version=&quot;1.0&quot; encoding=&quot;UTF-8&quot;?&gt;
+&lt;project xmlns=&quot;http://maven.apache.org/POM/4.0.0&quot;
+         xmlns:xsi=&quot;http://www.w3.org/2001/XMLSchema-instance&quot;
+         xsi:schemaLocation=&quot;http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd&quot;&gt;
+    &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+
+    &lt;parent&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+        &lt;version&gt;4.2.1&lt;/version&gt;
+        &lt;relativePath/&gt;
+    &lt;/parent&gt;
+
+    &lt;groupId&gt;com.trackflow&lt;/groupId&gt;
+    &lt;artifactId&gt;trackflow-backend&lt;/artifactId&gt;
+    &lt;version&gt;0.0.1-SNAPSHOT&lt;/version&gt;
+
+    &lt;properties&gt;
+        &lt;java.version&gt;21&lt;/java.version&gt;
+    &lt;/properties&gt;
+
+    &lt;dependencies&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-webmvc&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-security-oauth2-resource-server&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-data-jpa&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-flyway&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.flywaydb&lt;/groupId&gt;
+            &lt;artifactId&gt;flyway-mysql&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;com.mysql&lt;/groupId&gt;
+            &lt;artifactId&gt;mysql-connector-j&lt;/artifactId&gt;
+            &lt;scope&gt;runtime&lt;/scope&gt;
+        &lt;/dependency&gt;
+
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-webmvc-test&lt;/artifactId&gt;
+            &lt;scope&gt;test&lt;/scope&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-security-test&lt;/artifactId&gt;
+            &lt;scope&gt;test&lt;/scope&gt;
+        &lt;/dependency&gt;
+    &lt;/dependencies&gt;
+
+    &lt;build&gt;
+        &lt;plugins&gt;
+            &lt;plugin&gt;
+                &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+                &lt;artifactId&gt;spring-boot-maven-plugin&lt;/artifactId&gt;
+            &lt;/plugin&gt;
+        &lt;/plugins&gt;
+    &lt;/build&gt;
+&lt;/project&gt;
+</pre></details>
+<details><summary><code>.gitignore</code><span>files Git must not store</span></summary><pre># secrets
+.env
+# build output
+target/
+*.log
+# IDE
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+</pre></details>
+<details><summary><code>.env.example</code><span>template for secrets</span></summary><pre># Copy to .env and fill in. Never commit .env.
+DB_URL=jdbc:mysql://localhost:3306/trackflow
+# Tests delete all rows in this database. Its name must end with _test.
+TEST_DB_URL=jdbc:mysql://localhost:3306/trackflow_test
+DB_USERNAME=
+DB_PASSWORD=
+# At least 32 characters. Generate with: openssl rand -base64 48
+JWT_SECRET=
+# Password of the demo users (local profile only), 8 to 72 characters
+DEMO_PASSWORD=
+# Used only by docker-compose
+MYSQL_ROOT_PASSWORD=
+</pre></details>
+<details><summary><code>src/main/resources/application.yml</code><span>app settings; secrets come from variables</span></summary><pre>spring:
+  application:
+    name: trackflow
+  config:
+    import: &quot;optional:file:.env[.properties]&quot;
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/trackflow}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+
+app:
+  jwt:
+    secret: ${JWT_SECRET}
+    expiry: 1h
+  cors:
+    allowed-origin: http://localhost:5173
+</pre></details>
+<details><summary><code>src/test/resources/application-test.yml</code><span>settings used only by tests</span></summary><pre>spring:
+  datasource:
+    url: ${TEST_DB_URL:jdbc:mysql://localhost:3306/trackflow_test}
+
+app:
+  jwt:
+    # random for every test run
+    secret: ${random.uuid}${random.uuid}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/TrackflowApplication.java</code><span>the program's starting point</span></summary><pre>package com.trackflow;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class TrackflowApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(TrackflowApplication.class, args);
+    }
+}
+</pre></details>
+
+<h3>Database migration</h3>
+<p>Flyway runs files named <code>V1__...sql</code>, <code>V2__...sql</code> in order, once each. Do not edit a file after it has run; add a new one.</p>
+<div class="scroll"><table><thead><tr><th>Table</th><th>Holds</th><th>Important points</th></tr></thead><tbody><tr><td><code>users</code></td><td>Admins and drivers</td><td>Unique username, password stored as a BCrypt hash</td></tr><tr><td><code>orders</code></td><td>Orders</td><td>Status, assigned driver, <code>version</code> column against simultaneous changes</td></tr><tr><td><code>order_status_history</code></td><td>Every status change</td><td>From, to, who and when</td></tr></tbody></table></div>
+<details><summary><code>src/main/resources/db/migration/V1__create_tables.sql</code><span>creates the three tables and indexes</span></summary><pre>CREATE TABLE users (
+    id            BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    username      VARCHAR(50)  NOT NULL,
+    password_hash VARCHAR(100) NOT NULL,
+    full_name     VARCHAR(100) NOT NULL,
+    role          VARCHAR(20)  NOT NULL,
+    created_at    DATETIME(6)  NOT NULL,
+    CONSTRAINT uk_users_username UNIQUE (username),
+    CONSTRAINT ck_users_role CHECK (role IN (&#x27;ADMIN&#x27;, &#x27;DRIVER&#x27;))
+);
+
+CREATE TABLE orders (
+    id               BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    order_number     VARCHAR(20)  NOT NULL,
+    customer_name    VARCHAR(100) NOT NULL,
+    customer_phone   VARCHAR(20)  NOT NULL,
+    pickup_address   VARCHAR(255) NOT NULL,
+    delivery_address VARCHAR(255) NOT NULL,
+    item_description VARCHAR(255) NOT NULL,
+    status           VARCHAR(20)  NOT NULL,
+    driver_id        BIGINT       NULL,
+    created_by       BIGINT       NOT NULL,
+    created_at       DATETIME(6)  NOT NULL,
+    updated_at       DATETIME(6)  NOT NULL,
+    version          BIGINT       NOT NULL,
+    CONSTRAINT uk_orders_number UNIQUE (order_number),
+    CONSTRAINT fk_orders_driver FOREIGN KEY (driver_id) REFERENCES users (id),
+    CONSTRAINT fk_orders_created_by FOREIGN KEY (created_by) REFERENCES users (id),
+    CONSTRAINT ck_orders_status CHECK (status IN (&#x27;CREATED&#x27;, &#x27;ASSIGNED&#x27;, &#x27;PICKED_UP&#x27;, &#x27;DELIVERED&#x27;))
+);
+
+CREATE INDEX ix_orders_status_created ON orders (status, created_at);
+CREATE INDEX ix_orders_driver_created ON orders (driver_id, created_at);
+
+CREATE TABLE order_status_history (
+    id          BIGINT      NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    order_id    BIGINT      NOT NULL,
+    from_status VARCHAR(20) NULL,
+    to_status   VARCHAR(20) NOT NULL,
+    changed_by  BIGINT      NOT NULL,
+    changed_at  DATETIME(6) NOT NULL,
+    CONSTRAINT fk_history_order FOREIGN KEY (order_id) REFERENCES orders (id),
+    CONSTRAINT fk_history_user FOREIGN KEY (changed_by) REFERENCES users (id)
+);
+</pre></details>
+
+<h3>Entities and repositories</h3>
+<p>Spring Data writes the query from a method name such as <code>findByUsername</code>. <code>ddl-auto: validate</code> makes the app stop if an entity does not match its table.</p>
+<details><summary><code>src/main/java/com/trackflow/entity/Role.java</code><span>the two roles</span></summary><pre>package com.trackflow.entity;
+
+public enum Role {
+    ADMIN, DRIVER
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/entity/OrderStatus.java</code><span>the status rule</span></summary><pre>package com.trackflow.entity;
+
+public enum OrderStatus {
+    CREATED, ASSIGNED, PICKED_UP, DELIVERED;
+
+    /** Status only moves one step forward. */
+    public boolean canMoveTo(OrderStatus next) {
+        return next.ordinal() == ordinal() + 1;
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/entity/User.java</code><span>users table</span></summary><pre>package com.trackflow.entity;
+
+import jakarta.persistence.*;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+
+@Entity
+@Table(name = &quot;users&quot;)
+public class User {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    private String username;
+    private String passwordHash;
+    private String fullName;
+    @Enumerated(EnumType.STRING)
+    @Column(columnDefinition = &quot;varchar(20)&quot;)
+    private Role role;
+    private Instant createdAt;
+
+    protected User() {
+    }
+
+    public User(String username, String passwordHash, String fullName, Role role) {
+        this.username = username;
+        this.passwordHash = passwordHash;
+        this.fullName = fullName;
+        this.role = role;
+        this.createdAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+    }
+
+    public Long getId() { return id; }
+    public String getUsername() { return username; }
+    public String getPasswordHash() { return passwordHash; }
+    public String getFullName() { return fullName; }
+    public Role getRole() { return role; }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/entity/Order.java</code><span>orders table</span></summary><pre>package com.trackflow.entity;
+
+import jakarta.persistence.*;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+
+@Entity
+@Table(name = &quot;orders&quot;)
+public class Order {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    private String orderNumber;
+    private String customerName;
+    private String customerPhone;
+    private String pickupAddress;
+    private String deliveryAddress;
+    private String itemDescription;
+    @Enumerated(EnumType.STRING)
+    @Column(columnDefinition = &quot;varchar(20)&quot;)
+    private OrderStatus status;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = &quot;driver_id&quot;)
+    private User driver;
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = &quot;created_by&quot;)
+    private User createdBy;
+    private Instant createdAt;
+    private Instant updatedAt;
+    @Version
+    private long version;
+
+    protected Order() {
+    }
+
+    public Order(String orderNumber, String customerName, String customerPhone, String pickupAddress,
+                 String deliveryAddress, String itemDescription, User createdBy) {
+        this.orderNumber = orderNumber;
+        this.customerName = customerName;
+        this.customerPhone = customerPhone;
+        this.pickupAddress = pickupAddress;
+        this.deliveryAddress = deliveryAddress;
+        this.itemDescription = itemDescription;
+        this.createdBy = createdBy;
+        this.status = OrderStatus.CREATED;
+        this.createdAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        this.updatedAt = createdAt;
+    }
+
+    public void assignTo(User driver) {
+        this.driver = driver;
+        moveTo(OrderStatus.ASSIGNED);
+    }
+
+    public void moveTo(OrderStatus next) {
+        this.status = next;
+        this.updatedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+    }
+
+    public Long getId() { return id; }
+    public String getOrderNumber() { return orderNumber; }
+    public String getCustomerName() { return customerName; }
+    public String getCustomerPhone() { return customerPhone; }
+    public String getPickupAddress() { return pickupAddress; }
+    public String getDeliveryAddress() { return deliveryAddress; }
+    public String getItemDescription() { return itemDescription; }
+    public OrderStatus getStatus() { return status; }
+    public User getDriver() { return driver; }
+    public Instant getCreatedAt() { return createdAt; }
+    public Instant getUpdatedAt() { return updatedAt; }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/entity/OrderStatusHistory.java</code><span>history table</span></summary><pre>package com.trackflow.entity;
+
+import jakarta.persistence.*;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+
+@Entity
+@Table(name = &quot;order_status_history&quot;)
+public class OrderStatusHistory {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = &quot;order_id&quot;)
+    private Order order;
+    @Enumerated(EnumType.STRING)
+    @Column(columnDefinition = &quot;varchar(20)&quot;)
+    private OrderStatus fromStatus;
+    @Enumerated(EnumType.STRING)
+    @Column(columnDefinition = &quot;varchar(20)&quot;)
+    private OrderStatus toStatus;
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = &quot;changed_by&quot;)
+    private User changedBy;
+    private Instant changedAt;
+
+    protected OrderStatusHistory() {
+    }
+
+    public OrderStatusHistory(Order order, OrderStatus fromStatus, OrderStatus toStatus, User changedBy) {
+        this.order = order;
+        this.fromStatus = fromStatus;
+        this.toStatus = toStatus;
+        this.changedBy = changedBy;
+        this.changedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+    }
+
+    public OrderStatus getFromStatus() { return fromStatus; }
+    public OrderStatus getToStatus() { return toStatus; }
+    public User getChangedBy() { return changedBy; }
+    public Instant getChangedAt() { return changedAt; }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/repository/UserRepository.java</code><span>user queries</span></summary><pre>package com.trackflow.repository;
+
+import com.trackflow.entity.Role;
+import com.trackflow.entity.User;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.util.List;
+import java.util.Optional;
+
+public interface UserRepository extends JpaRepository&lt;User, Long&gt; {
+    Optional&lt;User&gt; findByUsername(String username);
+
+    List&lt;User&gt; findByRoleOrderByFullName(Role role);
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/repository/OrderRepository.java</code><span>order queries</span></summary><pre>package com.trackflow.repository;
+
+import com.trackflow.entity.Order;
+import com.trackflow.entity.OrderStatus;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.domain.Specification;
+import org.springframework.data.jpa.repository.EntityGraph;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Query;
+
+import java.util.List;
+import java.util.Optional;
+
+public interface OrderRepository extends JpaRepository&lt;Order, Long&gt;, JpaSpecificationExecutor&lt;Order&gt; {
+
+    @Override
+    @EntityGraph(attributePaths = &quot;driver&quot;)
+    Page&lt;Order&gt; findAll(Specification&lt;Order&gt; spec, Pageable pageable);
+
+    @EntityGraph(attributePaths = &quot;driver&quot;)
+    Page&lt;Order&gt; findByDriverId(Long driverId, Pageable pageable);
+
+    Optional&lt;Order&gt; findByIdAndDriverId(Long id, Long driverId);
+
+    @Query(&quot;select o.status as status, count(o) as total from Order o group by o.status&quot;)
+    List&lt;StatusCount&gt; countByStatus();
+
+    interface StatusCount {
+        OrderStatus getStatus();
+
+        long getTotal();
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/repository/OrderStatusHistoryRepository.java</code><span>history queries</span></summary><pre>package com.trackflow.repository;
+
+import com.trackflow.entity.OrderStatusHistory;
+import org.springframework.data.jpa.repository.EntityGraph;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.util.List;
+
+public interface OrderStatusHistoryRepository extends JpaRepository&lt;OrderStatusHistory, Long&gt; {
+    @EntityGraph(attributePaths = &quot;changedBy&quot;)
+    List&lt;OrderStatusHistory&gt; findByOrderIdOrderById(Long orderId);
+}
+</pre></details>
+<details><summary><code>src/test/java/com/trackflow/ApplicationStartTest.java</code><span>first test: the app starts</span></summary><pre>package com.trackflow;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
+
+@SpringBootTest
+@ActiveProfiles(&quot;test&quot;)
+class ApplicationStartTest {
+
+    /** Fails if the migration does not run or the entities do not match the tables. */
+    @Test
+    void applicationStarts() {
+    }
+}
+</pre></details>
+<pre class="cmd">mvn test</pre>
+<p class="ok">Result: 1 test passed.</p></section><section id="s2"><h2>Step 2: Login, security and errors</h2>
+<h3>How login works</h3>
+<ol><li>The client sends a username and password.</li>
+<li>The service compares the password with the BCrypt hash.</li>
+<li>It returns a JWT: a signed text holding the user id, role and expiry time (1 hour).</li>
+<li>The client sends it on every request: <code>Authorization: Bearer &lt;token&gt;</code>.</li>
+<li>Spring Security checks the signature and expiry, then the role for that path.</li></ol>
+<p>A wrong password and an unknown user get the same answer. CSRF protection is off because no cookies are used. CORS allows only <code>http://localhost:5173</code>.</p>
+<details><summary><code>src/main/java/com/trackflow/config/SecurityConfig.java</code><span>who may call what, JWT and CORS</span></summary><pre>package com.trackflow.config;
+
+import com.nimbusds.jose.jwk.source.ImmutableSecret;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jwt.*;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+
+import javax.crypto.SecretKey;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+@Configuration
+@EnableConfigurationProperties(JwtProperties.class)
+public class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain filterChain(HttpSecurity http, SecurityErrorWriter errors) throws Exception {
+        http
+                // no cookies are used, the token is sent in a header, so CSRF does not apply
+                .csrf(csrf -&gt; csrf.disable())
+                .cors(Customizer.withDefaults())
+                .sessionManagement(s -&gt; s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authorizeHttpRequests(auth -&gt; auth
+                        .requestMatchers(HttpMethod.POST, &quot;/api/auth/login&quot;).permitAll()
+                        .requestMatchers(&quot;/api/driver/**&quot;).hasRole(&quot;DRIVER&quot;)
+                        .requestMatchers(&quot;/api/orders/**&quot;, &quot;/api/drivers/**&quot;).hasRole(&quot;ADMIN&quot;)
+                        .anyRequest().authenticated())
+                .oauth2ResourceServer(oauth -&gt; oauth
+                        .jwt(jwt -&gt; jwt.jwtAuthenticationConverter(roleConverter()))
+                        .authenticationEntryPoint(errors)
+                        .accessDeniedHandler(errors))
+                .exceptionHandling(e -&gt; e.authenticationEntryPoint(errors).accessDeniedHandler(errors));
+        return http.build();
+    }
+
+    private static JwtAuthenticationConverter roleConverter() {
+        JwtGrantedAuthoritiesConverter authorities = new JwtGrantedAuthoritiesConverter();
+        authorities.setAuthoritiesClaimName(&quot;role&quot;);
+        authorities.setAuthorityPrefix(&quot;ROLE_&quot;);
+        JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
+        converter.setJwtGrantedAuthoritiesConverter(authorities);
+        return converter;
+    }
+
+    private static SecretKey key(JwtProperties properties) {
+        byte[] bytes = properties.secret().getBytes(StandardCharsets.UTF_8);
+        if (bytes.length &lt; 32) {
+            throw new IllegalStateException(&quot;JWT_SECRET must be at least 32 characters&quot;);
+        }
+        return new SecretKeySpec(bytes, &quot;HmacSHA256&quot;);
+    }
+
+    @Bean
+    JwtEncoder jwtEncoder(JwtProperties properties) {
+        return new NimbusJwtEncoder(new ImmutableSecret&lt;&gt;(key(properties)));
+    }
+
+    @Bean
+    JwtDecoder jwtDecoder(JwtProperties properties) {
+        return NimbusJwtDecoder.withSecretKey(key(properties)).macAlgorithm(MacAlgorithm.HS256).build();
+    }
+
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    CorsConfigurationSource corsConfigurationSource(@Value(&quot;${app.cors.allowed-origin}&quot;) String origin) {
+        CorsConfiguration cors = new CorsConfiguration();
+        cors.setAllowedOrigins(List.of(origin));
+        cors.setAllowedMethods(List.of(&quot;GET&quot;, &quot;POST&quot;, &quot;PATCH&quot;, &quot;OPTIONS&quot;));
+        cors.setAllowedHeaders(List.of(&quot;Authorization&quot;, &quot;Content-Type&quot;));
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration(&quot;/**&quot;, cors);
+        return source;
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/config/JwtProperties.java</code><span>JWT settings</span></summary><pre>package com.trackflow.config;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.time.Duration;
+
+@ConfigurationProperties(&quot;app.jwt&quot;)
+public record JwtProperties(String secret, Duration expiry) {
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/config/SecurityErrorWriter.java</code><span>401 and 403 responses</span></summary><pre>package com.trackflow.config;
+
+import com.trackflow.dto.ErrorResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.access.AccessDeniedHandler;
+import org.springframework.stereotype.Component;
+import tools.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.util.List;
+
+/** 401 and 403 happen before any controller, so they are written here in the common error format. */
+@Component
+public class SecurityErrorWriter implements AuthenticationEntryPoint, AccessDeniedHandler {
+
+    private final ObjectMapper mapper;
+
+    public SecurityErrorWriter(ObjectMapper mapper) {
+        this.mapper = mapper;
+    }
+
+    @Override
+    public void commence(HttpServletRequest request, HttpServletResponse response,
+                         AuthenticationException ex) throws IOException {
+        write(request, response, HttpStatus.UNAUTHORIZED, &quot;A valid token is required&quot;);
+    }
+
+    @Override
+    public void handle(HttpServletRequest request, HttpServletResponse response,
+                       AccessDeniedException ex) throws IOException {
+        write(request, response, HttpStatus.FORBIDDEN, &quot;You do not have access to this resource&quot;);
+    }
+
+    private void write(HttpServletRequest request, HttpServletResponse response,
+                       HttpStatus status, String message) throws IOException {
+        response.setStatus(status.value());
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        mapper.writeValue(response.getOutputStream(), new ErrorResponse(
+                Instant.now(), status.value(), status.name(), message, request.getRequestURI(), List.of()));
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/service/AuthService.java</code><span>checks password, creates token</span></summary><pre>package com.trackflow.service;
+
+import com.trackflow.config.JwtProperties;
+import com.trackflow.dto.LoginRequest;
+import com.trackflow.dto.LoginResponse;
+import com.trackflow.entity.User;
+import com.trackflow.exception.ApiException;
+import com.trackflow.repository.UserRepository;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jwt.JwsHeader;
+import org.springframework.security.oauth2.jwt.JwtClaimsSet;
+import org.springframework.security.oauth2.jwt.JwtEncoder;
+import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.Optional;
+import java.util.UUID;
+
+@Service
+public class AuthService {
+
+    private final UserRepository users;
+    private final PasswordEncoder passwordEncoder;
+    private final JwtEncoder jwtEncoder;
+    private final JwtProperties jwtProperties;
+    private final String dummyHash;
+
+    public AuthService(UserRepository users, PasswordEncoder passwordEncoder, JwtEncoder jwtEncoder,
+                       JwtProperties jwtProperties) {
+        this.users = users;
+        this.passwordEncoder = passwordEncoder;
+        this.jwtEncoder = jwtEncoder;
+        this.jwtProperties = jwtProperties;
+        this.dummyHash = passwordEncoder.encode(UUID.randomUUID().toString());
+    }
+
+    public LoginResponse login(LoginRequest request) {
+        Optional&lt;User&gt; found = users.findByUsername(request.username());
+        // always check a hash, so response time does not reveal whether the username exists
+        boolean matches = passwordEncoder.matches(request.password(),
+                found.map(User::getPasswordHash).orElse(dummyHash));
+        if (found.isEmpty() || !matches) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, &quot;INVALID_CREDENTIALS&quot;, &quot;Wrong username or password&quot;);
+        }
+        User user = found.get();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        Instant expiresAt = now.plus(jwtProperties.expiry());
+        JwtClaimsSet claims = JwtClaimsSet.builder()
+                .subject(user.getId().toString())
+                .claim(&quot;role&quot;, user.getRole().name())
+                .issuedAt(now)
+                .expiresAt(expiresAt)
+                .build();
+        String token = jwtEncoder.encode(
+                JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims)).getTokenValue();
+        return new LoginResponse(token, expiresAt, user.getUsername(), user.getFullName(), user.getRole());
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/controller/AuthController.java</code><span>the login endpoint</span></summary><pre>package com.trackflow.controller;
+
+import com.trackflow.dto.LoginRequest;
+import com.trackflow.dto.LoginResponse;
+import com.trackflow.service.AuthService;
+import jakarta.validation.Valid;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping(&quot;/api/auth&quot;)
+public class AuthController {
+
+    private final AuthService authService;
+
+    public AuthController(AuthService authService) {
+        this.authService = authService;
+    }
+
+    @PostMapping(&quot;/login&quot;)
+    public LoginResponse login(@Valid @RequestBody LoginRequest request) {
+        return authService.login(request);
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/LoginRequest.java</code><span>login input</span></summary><pre>package com.trackflow.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+
+public record LoginRequest(
+        @NotBlank @Size(max = 50) String username,
+        @NotBlank @Size(max = 72) String password) {
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/LoginResponse.java</code><span>login output</span></summary><pre>package com.trackflow.dto;
+
+import com.trackflow.entity.Role;
+
+import java.time.Instant;
+
+public record LoginResponse(String token, Instant expiresAt, String username, String fullName, Role role) {
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/ErrorResponse.java</code><span>the error format</span></summary><pre>package com.trackflow.dto;
+
+import java.time.Instant;
+import java.util.List;
+
+/** The one error format used by the whole API. */
+public record ErrorResponse(Instant timestamp, int status, String code, String message, String path,
+                            List&lt;FieldError&gt; fieldErrors) {
+
+    public record FieldError(String field, String message) {
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/exception/ApiException.java</code><span>errors thrown by the services</span></summary><pre>package com.trackflow.exception;
+
+import org.springframework.http.HttpStatus;
+
+public class ApiException extends RuntimeException {
+    private final HttpStatus status;
+    private final String code;
+
+    public ApiException(HttpStatus status, String code, String message) {
+        super(message);
+        this.status = status;
+        this.code = code;
+    }
+
+    public static ApiException notFound(String what) {
+        return new ApiException(HttpStatus.NOT_FOUND, &quot;NOT_FOUND&quot;, what + &quot; not found&quot;);
+    }
+
+    public static ApiException conflict(String code, String message) {
+        return new ApiException(HttpStatus.CONFLICT, code, message);
+    }
+
+    public static ApiException badRequest(String message) {
+        return new ApiException(HttpStatus.BAD_REQUEST, &quot;BAD_REQUEST&quot;, message);
+    }
+
+    public HttpStatus getStatus() { return status; }
+    public String getCode() { return code; }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/exception/GlobalExceptionHandler.java</code><span>turns errors into JSON</span></summary><pre>package com.trackflow.exception;
+
+import com.trackflow.dto.ErrorResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.http.*;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.ServletWebRequest;
+import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+import java.time.Instant;
+import java.util.List;
+
+@RestControllerAdvice
+public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    @ExceptionHandler(ApiException.class)
+    ResponseEntity&lt;ErrorResponse&gt; handleApi(ApiException ex, HttpServletRequest request) {
+        return build(ex.getStatus(), ex.getCode(), ex.getMessage(), request.getRequestURI());
+    }
+
+    @ExceptionHandler(OptimisticLockingFailureException.class)
+    ResponseEntity&lt;ErrorResponse&gt; handleConcurrentChange(HttpServletRequest request) {
+        return build(HttpStatus.CONFLICT, &quot;CONCURRENT_UPDATE&quot;,
+                &quot;The order was changed by someone else. Reload and try again.&quot;, request.getRequestURI());
+    }
+
+    @ExceptionHandler(Exception.class)
+    ResponseEntity&lt;ErrorResponse&gt; handleUnexpected(Exception ex, HttpServletRequest request) {
+        log.error(&quot;Unexpected error on {}&quot;, request.getRequestURI(), ex);
+        return build(HttpStatus.INTERNAL_SERVER_ERROR, &quot;INTERNAL_ERROR&quot;, &quot;Something went wrong&quot;,
+                request.getRequestURI());
+    }
+
+    @Override
+    protected ResponseEntity&lt;Object&gt; handleMethodArgumentNotValid(
+            MethodArgumentNotValidException ex, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        List&lt;ErrorResponse.FieldError&gt; fields = ex.getBindingResult().getFieldErrors().stream()
+                .map(e -&gt; new ErrorResponse.FieldError(e.getField(),
+                        e.isBindingFailure() ? &quot;has an invalid value&quot; : e.getDefaultMessage()))
+                .toList();
+        ErrorResponse body = new ErrorResponse(Instant.now(), 400, &quot;VALIDATION_FAILED&quot;,
+                &quot;Request validation failed&quot;, path(request), fields);
+        return ResponseEntity.badRequest().body(body);
+    }
+
+    /** Puts every built-in Spring MVC error (bad JSON, wrong method, ...) into the same format. */
+    @Override
+    protected ResponseEntity&lt;Object&gt; handleExceptionInternal(
+            Exception ex, Object ignored, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        HttpStatus httpStatus = HttpStatus.valueOf(status.value());
+        String message = httpStatus.getReasonPhrase();
+        if (ex instanceof MethodArgumentTypeMismatchException mismatch) {
+            message = &quot;Invalid value for &#x27;&quot; + mismatch.getName() + &quot;&#x27;&quot;;
+        } else if (httpStatus == HttpStatus.BAD_REQUEST) {
+            message = &quot;The request could not be read&quot;;
+        }
+        ErrorResponse body = new ErrorResponse(Instant.now(), status.value(), httpStatus.name(), message,
+                path(request), List.of());
+        return ResponseEntity.status(status).headers(headers).body(body);
+    }
+
+    private static String path(WebRequest request) {
+        return ((ServletWebRequest) request).getRequest().getRequestURI();
+    }
+
+    private static ResponseEntity&lt;ErrorResponse&gt; build(HttpStatus status, String code, String message, String path) {
+        return ResponseEntity.status(status)
+                .body(new ErrorResponse(Instant.now(), status.value(), code, message, path, List.of()));
+    }
+}
+</pre></details>
+<details><summary><code>src/test/java/com/trackflow/IntegrationTest.java</code><span>shared test setup (order helpers were added in step 3)</span></summary><pre>package com.trackflow;
+
+import com.trackflow.entity.Role;
+import com.trackflow.entity.User;
+import com.trackflow.repository.OrderRepository;
+import com.trackflow.repository.OrderStatusHistoryRepository;
+import com.trackflow.repository.UserRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
+import tools.jackson.databind.ObjectMapper;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.util.Map;
+import java.util.UUID;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/** Base class: real application, real MySQL test database, emptied before every test. */
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles(&quot;test&quot;)
+public abstract class IntegrationTest {
+
+    protected static final String PASSWORD = &quot;test-&quot; + UUID.randomUUID();
+
+    @Autowired protected MockMvc mvc;
+    @Autowired protected ObjectMapper mapper;
+    @Autowired protected UserRepository users;
+    @Autowired protected OrderRepository orders;
+    @Autowired protected OrderStatusHistoryRepository history;
+    @Autowired private PasswordEncoder passwordEncoder;
+    @Autowired private DataSource dataSource;
+
+    protected User admin;
+    protected User driver;
+    protected User otherDriver;
+
+    @BeforeEach
+    void resetDatabase() throws Exception {
+        try (Connection connection = dataSource.getConnection()) {
+            if (!connection.getCatalog().endsWith(&quot;_test&quot;)) {
+                throw new IllegalStateException(&quot;Refusing to delete data: TEST_DB_URL must end with _test&quot;);
+            }
+        }
+        history.deleteAllInBatch();
+        orders.deleteAllInBatch();
+        users.deleteAllInBatch();
+        String hash = passwordEncoder.encode(PASSWORD);
+        admin = users.save(new User(&quot;admin&quot;, hash, &quot;Test Admin&quot;, Role.ADMIN));
+        driver = users.save(new User(&quot;driver1&quot;, hash, &quot;Asha Driver&quot;, Role.DRIVER));
+        otherDriver = users.save(new User(&quot;driver2&quot;, hash, &quot;Bala Driver&quot;, Role.DRIVER));
+    }
+
+    /** Logs in through the real API and returns the Authorization header value. */
+    protected String bearer(User user) throws Exception {
+        String body = mvc.perform(post(&quot;/api/auth/login&quot;)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json(new Credentials(user.getUsername(), PASSWORD))))
+                .andReturn().getResponse().getContentAsString();
+        return &quot;Bearer &quot; + mapper.readTree(body).get(&quot;token&quot;).asString();
+    }
+
+    /** Creates an order through the API as the admin and returns its id. */
+    protected long createOrder(String customerName) throws Exception {
+        String body = mvc.perform(post(&quot;/api/orders&quot;)
+                        .header(&quot;Authorization&quot;, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json(Map.of(&quot;customerName&quot;, customerName, &quot;customerPhone&quot;, &quot;+91 90000 00000&quot;,
+                                &quot;pickupAddress&quot;, &quot;Warehouse 1&quot;, &quot;deliveryAddress&quot;, &quot;12 Lake Road&quot;,
+                                &quot;itemDescription&quot;, &quot;Box&quot;))))
+                .andReturn().getResponse().getContentAsString();
+        return mapper.readTree(body).get(&quot;id&quot;).asLong();
+    }
+
+    protected void assign(long orderId, User to) throws Exception {
+        mvc.perform(patch(&quot;/api/orders/{id}/assignment&quot;, orderId)
+                        .header(&quot;Authorization&quot;, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json(Map.of(&quot;driverId&quot;, to.getId()))))
+                .andExpect(status().isOk());
+    }
+
+    protected String json(Object value) {
+        return mapper.writeValueAsString(value);
+    }
+
+    private record Credentials(String username, String password) {
+    }
+}
+</pre></details>
+<details><summary><code>src/test/java/com/trackflow/LoginTest.java</code><span>login, token and CORS tests</span></summary><pre>package com.trackflow;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.ResultActions;
+
+import java.util.Map;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+class LoginTest extends IntegrationTest {
+
+    private ResultActions login(String username, String password) throws Exception {
+        return mvc.perform(post(&quot;/api/auth/login&quot;)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json(Map.of(&quot;username&quot;, username, &quot;password&quot;, password))));
+    }
+
+    @Test
+    void correctPasswordReturnsToken() throws Exception {
+        login(&quot;admin&quot;, PASSWORD)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath(&quot;$.token&quot;).isNotEmpty())
+                .andExpect(jsonPath(&quot;$.expiresAt&quot;).isNotEmpty())
+                .andExpect(jsonPath(&quot;$.role&quot;).value(&quot;ADMIN&quot;))
+                .andExpect(jsonPath(&quot;$.passwordHash&quot;).doesNotExist());
+    }
+
+    @Test
+    void wrongPasswordAndUnknownUserGetTheSameError() throws Exception {
+        for (String username : new String[]{&quot;admin&quot;, &quot;nobody&quot;}) {
+            login(username, &quot;wrong&quot;)
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;INVALID_CREDENTIALS&quot;));
+        }
+    }
+
+    @Test
+    void blankFieldsAreRejected() throws Exception {
+        login(&quot;&quot;, &quot;&quot;)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;VALIDATION_FAILED&quot;))
+                .andExpect(jsonPath(&quot;$.fieldErrors.length()&quot;).value(2));
+    }
+
+    @Test
+    void brokenJsonUsesTheSameErrorFormat() throws Exception {
+        mvc.perform(post(&quot;/api/auth/login&quot;).contentType(MediaType.APPLICATION_JSON).content(&quot;{oops&quot;))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;BAD_REQUEST&quot;))
+                .andExpect(jsonPath(&quot;$.path&quot;).value(&quot;/api/auth/login&quot;));
+    }
+
+    @Test
+    void missingOrTamperedTokenIsRejected() throws Exception {
+        mvc.perform(get(&quot;/api/orders&quot;))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;UNAUTHORIZED&quot;));
+        mvc.perform(get(&quot;/api/orders&quot;).header(&quot;Authorization&quot;, bearer(admin) + &quot;x&quot;))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;UNAUTHORIZED&quot;));
+    }
+
+    @Test
+    void thereIsNoRegistration() throws Exception {
+        mvc.perform(post(&quot;/api/auth/register&quot;).contentType(MediaType.APPLICATION_JSON).content(&quot;{}&quot;))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void corsAllowsOnlyTheFrontend() throws Exception {
+        mvc.perform(options(&quot;/api/orders&quot;)
+                        .header(&quot;Origin&quot;, &quot;http://localhost:5173&quot;)
+                        .header(&quot;Access-Control-Request-Method&quot;, &quot;GET&quot;))
+                .andExpect(status().isOk())
+                .andExpect(header().string(&quot;Access-Control-Allow-Origin&quot;, &quot;http://localhost:5173&quot;));
+        mvc.perform(options(&quot;/api/orders&quot;)
+                        .header(&quot;Origin&quot;, &quot;http://evil.example&quot;)
+                        .header(&quot;Access-Control-Request-Method&quot;, &quot;GET&quot;))
+                .andExpect(status().isForbidden());
+    }
+}
+</pre></details>
+<pre class="cmd">mvn test</pre>
+<p class="ok">Result: 8 tests passed.</p></section><section id="s3"><h2>Step 3: Admin features</h2>
+<p>The admin can create orders, list drivers, assign a driver, search, count and view one order. Search filters are optional and combined with a JPA <code>Specification</code>. Sorting is limited to a fixed list of fields, and page size to 100.</p>
+<details><summary><code>src/main/java/com/trackflow/controller/AdminOrderController.java</code><span>admin endpoints</span></summary><pre>package com.trackflow.controller;
+
+import com.trackflow.dto.*;
+import com.trackflow.entity.OrderStatus;
+import com.trackflow.service.OrderSearch;
+import com.trackflow.service.OrderService;
+import jakarta.validation.Valid;
+import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.*;
+
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+
+/** ADMIN only, enforced in SecurityConfig. */
+@RestController
+@RequestMapping(&quot;/api&quot;)
+public class AdminOrderController {
+
+    private final OrderService orderService;
+
+    public AdminOrderController(OrderService orderService) {
+        this.orderService = orderService;
+    }
+
+    @PostMapping(&quot;/orders&quot;)
+    @ResponseStatus(HttpStatus.CREATED)
+    public OrderResponse create(@Valid @RequestBody CreateOrderRequest request, @AuthenticationPrincipal Jwt jwt) {
+        return orderService.create(request, CurrentUser.id(jwt));
+    }
+
+    @GetMapping(&quot;/orders&quot;)
+    public PageResponse&lt;OrderResponse&gt; search(
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) OrderStatus status,
+            @RequestParam(required = false) Long driverId,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate createdFrom,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate createdTo,
+            @RequestParam(defaultValue = &quot;0&quot;) int page,
+            @RequestParam(defaultValue = &quot;20&quot;) int size,
+            @RequestParam(defaultValue = &quot;createdAt,desc&quot;) String sort) {
+        return orderService.search(new OrderSearch(q, status, driverId, createdFrom, createdTo), page, size, sort);
+    }
+
+    @GetMapping(&quot;/orders/counts&quot;)
+    public Map&lt;OrderStatus, Long&gt; counts() {
+        return orderService.countByStatus();
+    }
+
+    @GetMapping(&quot;/orders/{id}&quot;)
+    public OrderDetailResponse get(@PathVariable Long id) {
+        return orderService.get(id);
+    }
+
+    @PatchMapping(&quot;/orders/{id}/assignment&quot;)
+    public OrderResponse assign(@PathVariable Long id, @Valid @RequestBody AssignDriverRequest request,
+                                @AuthenticationPrincipal Jwt jwt) {
+        return orderService.assignDriver(id, request.driverId(), CurrentUser.id(jwt));
+    }
+
+    @GetMapping(&quot;/drivers&quot;)
+    public List&lt;DriverResponse&gt; drivers() {
+        return orderService.drivers();
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/controller/CurrentUser.java</code><span>reads the user id from the token</span></summary><pre>package com.trackflow.controller;
+
+import org.springframework.security.oauth2.jwt.Jwt;
+
+final class CurrentUser {
+
+    private CurrentUser() {
+    }
+
+    static Long id(Jwt jwt) {
+        return Long.valueOf(jwt.getSubject());
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/service/OrderService.java</code><span>the order rules (driver methods were added in step 4)</span></summary><pre>package com.trackflow.service;
+
+import com.trackflow.dto.*;
+import com.trackflow.entity.*;
+import com.trackflow.exception.ApiException;
+import com.trackflow.repository.OrderRepository;
+import com.trackflow.repository.OrderStatusHistoryRepository;
+import com.trackflow.repository.UserRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.*;
+
+@Service
+@Transactional
+public class OrderService {
+
+    private final OrderRepository orders;
+    private final OrderStatusHistoryRepository history;
+    private final UserRepository users;
+
+    public OrderService(OrderRepository orders, OrderStatusHistoryRepository history, UserRepository users) {
+        this.orders = orders;
+        this.history = history;
+        this.users = users;
+    }
+
+    public OrderResponse create(CreateOrderRequest request, Long adminId) {
+        User admin = user(adminId);
+        String number = &quot;TF-&quot; + UUID.randomUUID().toString().replace(&quot;-&quot;, &quot;&quot;).substring(0, 10).toUpperCase(Locale.ROOT);
+        Order order = orders.save(new Order(number, request.customerName().trim(), request.customerPhone().trim(),
+                request.pickupAddress().trim(), request.deliveryAddress().trim(),
+                request.itemDescription().trim(), admin));
+        history.save(new OrderStatusHistory(order, null, OrderStatus.CREATED, admin));
+        return OrderResponse.from(order);
+    }
+
+    public OrderResponse assignDriver(Long orderId, Long driverId, Long adminId) {
+        Order order = orders.findById(orderId).orElseThrow(() -&gt; ApiException.notFound(&quot;Order&quot;));
+        User driver = users.findById(driverId)
+                .filter(u -&gt; u.getRole() == Role.DRIVER)
+                .orElseThrow(() -&gt; ApiException.badRequest(&quot;driverId does not belong to a driver&quot;));
+        requireNextStatus(order, OrderStatus.ASSIGNED);
+        order.assignTo(driver);
+        history.save(new OrderStatusHistory(order, OrderStatus.CREATED, OrderStatus.ASSIGNED, user(adminId)));
+        return OrderResponse.from(order);
+    }
+
+    @Transactional(readOnly = true)
+    public PageResponse&lt;OrderResponse&gt; search(OrderSearch search, int page, int size, String sort) {
+        return PageResponse.from(orders.findAll(search.toSpecification(), Paging.of(page, size, sort)),
+                OrderResponse::from);
+    }
+
+    @Transactional(readOnly = true)
+    public OrderDetailResponse get(Long orderId) {
+        return detail(orders.findById(orderId).orElseThrow(() -&gt; ApiException.notFound(&quot;Order&quot;)));
+    }
+
+    /** Every status is in the result, also those with no orders. */
+    @Transactional(readOnly = true)
+    public Map&lt;OrderStatus, Long&gt; countByStatus() {
+        Map&lt;OrderStatus, Long&gt; counts = new LinkedHashMap&lt;&gt;();
+        for (OrderStatus status : OrderStatus.values()) {
+            counts.put(status, 0L);
+        }
+        orders.countByStatus().forEach(row -&gt; counts.put(row.getStatus(), row.getTotal()));
+        return counts;
+    }
+
+    @Transactional(readOnly = true)
+    public List&lt;DriverResponse&gt; drivers() {
+        return users.findByRoleOrderByFullName(Role.DRIVER).stream().map(DriverResponse::from).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public PageResponse&lt;OrderResponse&gt; driverOrders(Long driverId, int page, int size) {
+        return PageResponse.from(orders.findByDriverId(driverId, Paging.of(page, size, &quot;createdAt,desc&quot;)),
+                OrderResponse::from);
+    }
+
+    @Transactional(readOnly = true)
+    public OrderDetailResponse driverOrder(Long orderId, Long driverId) {
+        return detail(ownOrder(orderId, driverId));
+    }
+
+    public OrderResponse updateStatus(Long orderId, OrderStatus next, Long driverId) {
+        Order order = ownOrder(orderId, driverId);
+        requireNextStatus(order, next);
+        OrderStatus previous = order.getStatus();
+        order.moveTo(next);
+        history.save(new OrderStatusHistory(order, previous, next, user(driverId)));
+        return OrderResponse.from(order);
+    }
+
+    /** Another driver&#x27;s order looks exactly like a missing one. */
+    private Order ownOrder(Long orderId, Long driverId) {
+        return orders.findByIdAndDriverId(orderId, driverId).orElseThrow(() -&gt; ApiException.notFound(&quot;Order&quot;));
+    }
+
+    private OrderDetailResponse detail(Order order) {
+        return new OrderDetailResponse(OrderResponse.from(order),
+                history.findByOrderIdOrderById(order.getId()).stream().map(HistoryResponse::from).toList());
+    }
+
+    private User user(Long id) {
+        return users.findById(id).orElseThrow(() -&gt; ApiException.notFound(&quot;User&quot;));
+    }
+
+    private static void requireNextStatus(Order order, OrderStatus next) {
+        if (!order.getStatus().canMoveTo(next)) {
+            throw ApiException.conflict(&quot;INVALID_STATUS_CHANGE&quot;,
+                    &quot;Cannot change status from &quot; + order.getStatus() + &quot; to &quot; + next);
+        }
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/service/OrderSearch.java</code><span>search filters</span></summary><pre>package com.trackflow.service;
+
+import com.trackflow.entity.Order;
+import com.trackflow.entity.OrderStatus;
+import jakarta.persistence.criteria.Predicate;
+import org.springframework.data.jpa.domain.Specification;
+
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/** Search filters. Every field is optional; dates are UTC and both ends are included. */
+public record OrderSearch(String q, OrderStatus status, Long driverId, LocalDate createdFrom, LocalDate createdTo) {
+
+    Specification&lt;Order&gt; toSpecification() {
+        return (order, query, cb) -&gt; {
+            List&lt;Predicate&gt; filters = new ArrayList&lt;&gt;();
+            if (q != null &amp;&amp; !q.isBlank()) {
+                // escape LIKE wildcards so they are searched as normal characters
+                String text = &quot;%&quot; + q.trim().toLowerCase(Locale.ROOT)
+                        .replace(&quot;!&quot;, &quot;!!&quot;).replace(&quot;%&quot;, &quot;!%&quot;).replace(&quot;_&quot;, &quot;!_&quot;) + &quot;%&quot;;
+                filters.add(cb.or(
+                        cb.like(cb.lower(order.get(&quot;orderNumber&quot;)), text, &#x27;!&#x27;),
+                        cb.like(cb.lower(order.get(&quot;customerName&quot;)), text, &#x27;!&#x27;),
+                        cb.like(cb.lower(order.get(&quot;customerPhone&quot;)), text, &#x27;!&#x27;),
+                        cb.like(cb.lower(order.get(&quot;deliveryAddress&quot;)), text, &#x27;!&#x27;)));
+            }
+            if (status != null) {
+                filters.add(cb.equal(order.get(&quot;status&quot;), status));
+            }
+            if (driverId != null) {
+                filters.add(cb.equal(order.get(&quot;driver&quot;).get(&quot;id&quot;), driverId));
+            }
+            if (createdFrom != null) {
+                filters.add(cb.greaterThanOrEqualTo(order.get(&quot;createdAt&quot;),
+                        createdFrom.atStartOfDay().toInstant(ZoneOffset.UTC)));
+            }
+            if (createdTo != null) {
+                filters.add(cb.lessThan(order.get(&quot;createdAt&quot;),
+                        createdTo.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC)));
+            }
+            return cb.and(filters.toArray(Predicate[]::new));
+        };
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/service/Paging.java</code><span>page and sort checks</span></summary><pre>package com.trackflow.service;
+
+import com.trackflow.exception.ApiException;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+
+import java.util.Set;
+
+final class Paging {
+
+    private static final Set&lt;String&gt; SORT_FIELDS =
+            Set.of(&quot;createdAt&quot;, &quot;updatedAt&quot;, &quot;orderNumber&quot;, &quot;customerName&quot;, &quot;status&quot;);
+
+    private Paging() {
+    }
+
+    /** sort has the form &quot;field,asc&quot; or &quot;field,desc&quot;. */
+    static Pageable of(int page, int size, String sort) {
+        if (page &lt; 0 || page &gt; 1_000_000 || size &lt; 1 || size &gt; 100) {
+            throw ApiException.badRequest(&quot;page must be 0 or more and size must be between 1 and 100&quot;);
+        }
+        String[] parts = sort.split(&quot;,&quot;, -1);
+        if (parts.length &gt; 2 || !SORT_FIELDS.contains(parts[0])) {
+            throw ApiException.badRequest(&quot;sort must be one of &quot; + SORT_FIELDS + &quot;, optionally followed by ,asc or ,desc&quot;);
+        }
+        Sort.Direction direction = parts.length == 1 ? Sort.Direction.ASC : Sort.Direction.fromOptionalString(parts[1])
+                .orElseThrow(() -&gt; ApiException.badRequest(&quot;sort direction must be asc or desc&quot;));
+        // id as a second key keeps the page order stable
+        return PageRequest.of(page, size, Sort.by(direction, parts[0]).and(Sort.by(direction, &quot;id&quot;)));
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/CreateOrderRequest.java</code><span>new order input and validation</span></summary><pre>package com.trackflow.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+
+public record CreateOrderRequest(
+        @NotBlank @Size(max = 100) String customerName,
+        @NotBlank @Pattern(regexp = &quot;\\+?[0-9 \\-]{7,20}&quot;, message = &quot;must be a valid phone number&quot;)
+        String customerPhone,
+        @NotBlank @Size(max = 255) String pickupAddress,
+        @NotBlank @Size(max = 255) String deliveryAddress,
+        @NotBlank @Size(max = 255) String itemDescription) {
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/AssignDriverRequest.java</code><span>assign input</span></summary><pre>package com.trackflow.dto;
+
+import jakarta.validation.constraints.NotNull;
+
+public record AssignDriverRequest(@NotNull Long driverId) {
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/DriverResponse.java</code><span>driver output</span></summary><pre>package com.trackflow.dto;
+
+import com.trackflow.entity.User;
+
+public record DriverResponse(Long id, String username, String fullName) {
+
+    public static DriverResponse from(User user) {
+        return new DriverResponse(user.getId(), user.getUsername(), user.getFullName());
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/OrderResponse.java</code><span>order output</span></summary><pre>package com.trackflow.dto;
+
+import com.trackflow.entity.Order;
+import com.trackflow.entity.OrderStatus;
+
+import java.time.Instant;
+
+public record OrderResponse(Long id, String orderNumber, String customerName, String customerPhone,
+                            String pickupAddress, String deliveryAddress, String itemDescription,
+                            OrderStatus status, DriverResponse driver, Instant createdAt, Instant updatedAt) {
+
+    public static OrderResponse from(Order o) {
+        return new OrderResponse(o.getId(), o.getOrderNumber(), o.getCustomerName(), o.getCustomerPhone(),
+                o.getPickupAddress(), o.getDeliveryAddress(), o.getItemDescription(), o.getStatus(),
+                o.getDriver() == null ? null : DriverResponse.from(o.getDriver()),
+                o.getCreatedAt(), o.getUpdatedAt());
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/HistoryResponse.java</code><span>history output</span></summary><pre>package com.trackflow.dto;
+
+import com.trackflow.entity.OrderStatus;
+import com.trackflow.entity.OrderStatusHistory;
+
+import java.time.Instant;
+
+public record HistoryResponse(OrderStatus fromStatus, OrderStatus toStatus, String changedBy, Instant changedAt) {
+
+    public static HistoryResponse from(OrderStatusHistory h) {
+        return new HistoryResponse(h.getFromStatus(), h.getToStatus(), h.getChangedBy().getUsername(),
+                h.getChangedAt());
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/OrderDetailResponse.java</code><span>order with history</span></summary><pre>package com.trackflow.dto;
+
+import java.util.List;
+
+public record OrderDetailResponse(OrderResponse order, List&lt;HistoryResponse&gt; history) {
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/PageResponse.java</code><span>paged output</span></summary><pre>package com.trackflow.dto;
+
+import org.springframework.data.domain.Page;
+
+import java.util.List;
+import java.util.function.Function;
+
+public record PageResponse&lt;T&gt;(List&lt;T&gt; content, int page, int size, long totalElements, int totalPages) {
+
+    public static &lt;E, T&gt; PageResponse&lt;T&gt; from(Page&lt;E&gt; page, Function&lt;E, T&gt; mapper) {
+        return new PageResponse&lt;&gt;(page.getContent().stream().map(mapper).toList(),
+                page.getNumber(), page.getSize(), page.getTotalElements(), page.getTotalPages());
+    }
+}
+</pre></details>
+<details><summary><code>src/test/java/com/trackflow/AdminOrderTest.java</code><span>admin and role tests</span></summary><pre>package com.trackflow;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.Map;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+class AdminOrderTest extends IntegrationTest {
+
+    @Test
+    void driverCannotUseAdminEndpoints() throws Exception {
+        long id = createOrder(&quot;Ravi&quot;);
+        String token = bearer(driver);
+        for (var request : new org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder[]{
+                get(&quot;/api/orders&quot;), get(&quot;/api/orders/counts&quot;), get(&quot;/api/orders/{id}&quot;, id), get(&quot;/api/drivers&quot;),
+                post(&quot;/api/orders&quot;).contentType(MediaType.APPLICATION_JSON).content(&quot;{}&quot;),
+                patch(&quot;/api/orders/{id}/assignment&quot;, id).contentType(MediaType.APPLICATION_JSON)
+                        .content(json(Map.of(&quot;driverId&quot;, driver.getId())))}) {
+            mvc.perform(request.header(&quot;Authorization&quot;, token))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;FORBIDDEN&quot;));
+        }
+    }
+
+    @Test
+    void createdOrderStartsAsCreatedWithHistory() throws Exception {
+        long id = createOrder(&quot;Ravi&quot;);
+        mvc.perform(get(&quot;/api/orders/{id}&quot;, id).header(&quot;Authorization&quot;, bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath(&quot;$.order.status&quot;).value(&quot;CREATED&quot;))
+                .andExpect(jsonPath(&quot;$.order.driver&quot;).doesNotExist())
+                .andExpect(jsonPath(&quot;$.history.length()&quot;).value(1))
+                .andExpect(jsonPath(&quot;$.history[0].toStatus&quot;).value(&quot;CREATED&quot;))
+                .andExpect(jsonPath(&quot;$.history[0].changedBy&quot;).value(&quot;admin&quot;))
+                .andExpect(jsonPath(&quot;$.history[0].changedAt&quot;).isNotEmpty());
+    }
+
+    @Test
+    void invalidOrderIsRejected() throws Exception {
+        mvc.perform(post(&quot;/api/orders&quot;).header(&quot;Authorization&quot;, bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json(Map.of(&quot;customerName&quot;, &quot; &quot;, &quot;customerPhone&quot;, &quot;abc&quot;))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;VALIDATION_FAILED&quot;))
+                .andExpect(jsonPath(&quot;$.fieldErrors[?(@.field == &#x27;customerPhone&#x27;)]&quot;).exists())
+                .andExpect(jsonPath(&quot;$.fieldErrors[?(@.field == &#x27;deliveryAddress&#x27;)]&quot;).exists());
+        org.junit.jupiter.api.Assertions.assertEquals(0, orders.count());
+    }
+
+    @Test
+    void assigningWorksOnlyOnceAndOnlyForDrivers() throws Exception {
+        long id = createOrder(&quot;Ravi&quot;);
+        String token = bearer(admin);
+        mvc.perform(patch(&quot;/api/orders/{id}/assignment&quot;, id).header(&quot;Authorization&quot;, token)
+                        .contentType(MediaType.APPLICATION_JSON).content(json(Map.of(&quot;driverId&quot;, admin.getId()))))
+                .andExpect(status().isBadRequest());
+        assign(id, driver);
+        mvc.perform(patch(&quot;/api/orders/{id}/assignment&quot;, id).header(&quot;Authorization&quot;, token)
+                        .contentType(MediaType.APPLICATION_JSON).content(json(Map.of(&quot;driverId&quot;, otherDriver.getId()))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;INVALID_STATUS_CHANGE&quot;));
+        mvc.perform(get(&quot;/api/orders/{id}&quot;, id).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.order.driver.username&quot;).value(&quot;driver1&quot;))
+                .andExpect(jsonPath(&quot;$.history.length()&quot;).value(2));
+    }
+
+    @Test
+    void searchFiltersAndPages() throws Exception {
+        createOrder(&quot;Ravi Kumar&quot;);
+        createOrder(&quot;Meena&quot;);
+        long assigned = createOrder(&quot;Ravi Teja&quot;);
+        assign(assigned, driver);
+        String token = bearer(admin);
+        String today = LocalDate.now(ZoneOffset.UTC).toString();
+
+        mvc.perform(get(&quot;/api/orders?q=ravi&amp;size=1&amp;sort=customerName,asc&quot;).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.totalElements&quot;).value(2))
+                .andExpect(jsonPath(&quot;$.totalPages&quot;).value(2))
+                .andExpect(jsonPath(&quot;$.content[0].customerName&quot;).value(&quot;Ravi Kumar&quot;));
+        mvc.perform(get(&quot;/api/orders?status=ASSIGNED&amp;driverId=&quot; + driver.getId()).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.totalElements&quot;).value(1))
+                .andExpect(jsonPath(&quot;$.content[0].id&quot;).value(assigned));
+        mvc.perform(get(&quot;/api/orders?createdFrom=&quot; + today + &quot;&amp;createdTo=&quot; + today).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.totalElements&quot;).value(3));
+        mvc.perform(get(&quot;/api/orders?createdTo=2000-01-01&quot;).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.totalElements&quot;).value(0));
+        // % is a normal character, not a wildcard
+        mvc.perform(get(&quot;/api/orders&quot;).param(&quot;q&quot;, &quot;%&quot;).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.totalElements&quot;).value(0));
+    }
+
+    @Test
+    void badSearchParametersGiveBadRequest() throws Exception {
+        String token = bearer(admin);
+        for (String query : new String[]{&quot;size=0&quot;, &quot;size=101&quot;, &quot;page=-1&quot;, &quot;sort=password&quot;, &quot;sort=status,up&quot;,
+                &quot;status=LOST&quot;, &quot;createdFrom=yesterday&quot;}) {
+            mvc.perform(get(&quot;/api/orders?&quot; + query).header(&quot;Authorization&quot;, token))
+                    .andExpect(status().isBadRequest());
+        }
+        mvc.perform(get(&quot;/api/orders/999999&quot;).header(&quot;Authorization&quot;, token)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void countsAndDrivers() throws Exception {
+        createOrder(&quot;A&quot;);
+        assign(createOrder(&quot;B&quot;), driver);
+        String token = bearer(admin);
+        mvc.perform(get(&quot;/api/orders/counts&quot;).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.CREATED&quot;).value(1))
+                .andExpect(jsonPath(&quot;$.ASSIGNED&quot;).value(1))
+                .andExpect(jsonPath(&quot;$.PICKED_UP&quot;).value(0))
+                .andExpect(jsonPath(&quot;$.DELIVERED&quot;).value(0));
+        mvc.perform(get(&quot;/api/drivers&quot;).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.length()&quot;).value(2))
+                .andExpect(jsonPath(&quot;$[0].username&quot;).value(&quot;driver1&quot;))
+                .andExpect(jsonPath(&quot;$[0].passwordHash&quot;).doesNotExist());
+    }
+}
+</pre></details>
+<pre class="cmd">mvn test</pre>
+<p class="ok">Result: 15 tests passed.</p></section><section id="s4"><h2>Step 4: Driver features and status rules</h2>
+<p>The driver's id always comes from the token, never from the request. So a driver cannot pretend to be someone else.</p>
+<p><code>OrderStatus.canMoveTo</code> allows only the next step. Anything else returns <b>409</b> and saves nothing. The status change and its history row are saved in one transaction: both succeed or both fail.</p>
+<details><summary><code>src/main/java/com/trackflow/controller/DriverOrderController.java</code><span>driver endpoints</span></summary><pre>package com.trackflow.controller;
+
+import com.trackflow.dto.*;
+import com.trackflow.service.OrderService;
+import jakarta.validation.Valid;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.*;
+
+/** DRIVER only, enforced in SecurityConfig. The driver is always taken from the token. */
+@RestController
+@RequestMapping(&quot;/api/driver/orders&quot;)
+public class DriverOrderController {
+
+    private final OrderService orderService;
+
+    public DriverOrderController(OrderService orderService) {
+        this.orderService = orderService;
+    }
+
+    @GetMapping
+    public PageResponse&lt;OrderResponse&gt; list(@RequestParam(defaultValue = &quot;0&quot;) int page,
+                                            @RequestParam(defaultValue = &quot;20&quot;) int size,
+                                            @AuthenticationPrincipal Jwt jwt) {
+        return orderService.driverOrders(CurrentUser.id(jwt), page, size);
+    }
+
+    @GetMapping(&quot;/{id}&quot;)
+    public OrderDetailResponse get(@PathVariable Long id, @AuthenticationPrincipal Jwt jwt) {
+        return orderService.driverOrder(id, CurrentUser.id(jwt));
+    }
+
+    @PatchMapping(&quot;/{id}/status&quot;)
+    public OrderResponse updateStatus(@PathVariable Long id, @Valid @RequestBody UpdateStatusRequest request,
+                                      @AuthenticationPrincipal Jwt jwt) {
+        return orderService.updateStatus(id, request.status(), CurrentUser.id(jwt));
+    }
+}
+</pre></details>
+<details><summary><code>src/main/java/com/trackflow/dto/UpdateStatusRequest.java</code><span>status input</span></summary><pre>package com.trackflow.dto;
+
+import com.trackflow.entity.OrderStatus;
+import jakarta.validation.constraints.NotNull;
+
+public record UpdateStatusRequest(@NotNull OrderStatus status) {
+}
+</pre></details>
+<details><summary><code>src/test/java/com/trackflow/DriverOrderTest.java</code><span>own orders and status tests</span></summary><pre>package com.trackflow;
+
+import com.trackflow.entity.Order;
+import com.trackflow.entity.OrderStatus;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.ResultActions;
+
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+class DriverOrderTest extends IntegrationTest {
+
+    private ResultActions move(String token, long id, String status) throws Exception {
+        return mvc.perform(patch(&quot;/api/driver/orders/{id}/status&quot;, id).header(&quot;Authorization&quot;, token)
+                .contentType(MediaType.APPLICATION_JSON).content(json(Map.of(&quot;status&quot;, status))));
+    }
+
+    @Test
+    void driverSeesOnlyOwnOrders() throws Exception {
+        long mine = createOrder(&quot;Mine&quot;);
+        assign(mine, driver);
+        long theirs = createOrder(&quot;Theirs&quot;);
+        assign(theirs, otherDriver);
+        createOrder(&quot;Unassigned&quot;);
+        String token = bearer(driver);
+
+        mvc.perform(get(&quot;/api/driver/orders&quot;).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.totalElements&quot;).value(1))
+                .andExpect(jsonPath(&quot;$.content[0].id&quot;).value(mine));
+        mvc.perform(get(&quot;/api/driver/orders/{id}&quot;, theirs).header(&quot;Authorization&quot;, token))
+                .andExpect(status().isNotFound());
+        move(token, theirs, &quot;PICKED_UP&quot;).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void adminCannotUseDriverEndpoints() throws Exception {
+        long id = createOrder(&quot;Ravi&quot;);
+        assign(id, driver);
+        String token = bearer(admin);
+        mvc.perform(get(&quot;/api/driver/orders&quot;).header(&quot;Authorization&quot;, token)).andExpect(status().isForbidden());
+        mvc.perform(get(&quot;/api/driver/orders/{id}&quot;, id).header(&quot;Authorization&quot;, token))
+                .andExpect(status().isForbidden());
+        move(token, id, &quot;PICKED_UP&quot;).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void driverMovesOrderStepByStepAndHistoryIsKept() throws Exception {
+        long id = createOrder(&quot;Ravi&quot;);
+        assign(id, driver);
+        String token = bearer(driver);
+
+        move(token, id, &quot;PICKED_UP&quot;).andExpect(status().isOk()).andExpect(jsonPath(&quot;$.status&quot;).value(&quot;PICKED_UP&quot;));
+        move(token, id, &quot;DELIVERED&quot;).andExpect(status().isOk()).andExpect(jsonPath(&quot;$.status&quot;).value(&quot;DELIVERED&quot;));
+
+        mvc.perform(get(&quot;/api/driver/orders/{id}&quot;, id).header(&quot;Authorization&quot;, token))
+                .andExpect(jsonPath(&quot;$.history.length()&quot;).value(4))
+                .andExpect(jsonPath(&quot;$.history[1].changedBy&quot;).value(&quot;admin&quot;))
+                .andExpect(jsonPath(&quot;$.history[2].fromStatus&quot;).value(&quot;ASSIGNED&quot;))
+                .andExpect(jsonPath(&quot;$.history[2].toStatus&quot;).value(&quot;PICKED_UP&quot;))
+                .andExpect(jsonPath(&quot;$.history[2].changedBy&quot;).value(&quot;driver1&quot;))
+                .andExpect(jsonPath(&quot;$.history[3].toStatus&quot;).value(&quot;DELIVERED&quot;));
+    }
+
+    @Test
+    void invalidChangesAreRejectedAndChangeNothing() throws Exception {
+        long id = createOrder(&quot;Ravi&quot;);
+        assign(id, driver);
+        String token = bearer(driver);
+
+        for (String status : new String[]{&quot;CREATED&quot;, &quot;ASSIGNED&quot;, &quot;DELIVERED&quot;}) {
+            move(token, id, status).andExpect(status().isConflict())
+                    .andExpect(jsonPath(&quot;$.code&quot;).value(&quot;INVALID_STATUS_CHANGE&quot;));
+        }
+        move(token, id, &quot;LOST&quot;).andExpect(status().isBadRequest());
+        assertEquals(OrderStatus.ASSIGNED, orders.findById(id).map(Order::getStatus).orElseThrow());
+        assertEquals(2, history.findByOrderIdOrderById(id).size());
+
+        move(token, id, &quot;PICKED_UP&quot;).andExpect(status().isOk());
+        move(token, id, &quot;PICKED_UP&quot;).andExpect(status().isConflict());
+        move(token, id, &quot;DELIVERED&quot;).andExpect(status().isOk());
+        move(token, id, &quot;PICKED_UP&quot;).andExpect(status().isConflict());
+    }
+}
+</pre></details>
+<details><summary><code>src/test/java/com/trackflow/OrderStatusTest.java</code><span>checks every possible status pair</span></summary><pre>package com.trackflow;
+
+import com.trackflow.entity.OrderStatus;
+import org.junit.jupiter.api.Test;
+
+import static com.trackflow.entity.OrderStatus.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class OrderStatusTest {
+
+    @Test
+    void onlyTheNextStepIsAllowed() {
+        for (OrderStatus from : values()) {
+            for (OrderStatus to : values()) {
+                boolean expected = (from == CREATED &amp;&amp; to == ASSIGNED)
+                        || (from == ASSIGNED &amp;&amp; to == PICKED_UP)
+                        || (from == PICKED_UP &amp;&amp; to == DELIVERED);
+                assertEquals(expected, from.canMoveTo(to), from + &quot; -&gt; &quot; + to);
+            }
+        }
+    }
+}
+</pre></details>
+<pre class="cmd">mvn test</pre>
+<p class="ok">Result: 20 tests passed.</p></section><section id="s5"><h2>Step 5: Demo data and a real run</h2>
+<p>The seeder runs only with the <code>local</code> profile and only when there are no users.</p>
+<details><summary><code>src/main/java/com/trackflow/config/DemoDataSeeder.java</code><span>demo users and six orders</span></summary><pre>package com.trackflow.config;
+
+import com.trackflow.dto.CreateOrderRequest;
+import com.trackflow.entity.OrderStatus;
+import com.trackflow.entity.Role;
+import com.trackflow.entity.User;
+import com.trackflow.repository.UserRepository;
+import com.trackflow.service.OrderService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.context.annotation.Profile;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
+
+/** Demo users and orders. Only active in the &quot;local&quot; profile and only fills an empty database. */
+@Component
+@Profile(&quot;local&quot;)
+public class DemoDataSeeder implements ApplicationRunner {
+
+    private static final Logger log = LoggerFactory.getLogger(DemoDataSeeder.class);
+
+    private final UserRepository users;
+    private final OrderService orderService;
+    private final PasswordEncoder passwordEncoder;
+    private final String password;
+
+    public DemoDataSeeder(UserRepository users, OrderService orderService, PasswordEncoder passwordEncoder,
+                          @Value(&quot;${DEMO_PASSWORD:}&quot;) String password) {
+        this.users = users;
+        this.orderService = orderService;
+        this.passwordEncoder = passwordEncoder;
+        this.password = password;
+    }
+
+    @Override
+    @Transactional
+    public void run(ApplicationArguments args) {
+        if (users.count() &gt; 0) {
+            return;
+        }
+        if (password.length() &lt; 8 || password.length() &gt; 72) {
+            throw new IllegalStateException(&quot;Set DEMO_PASSWORD (8 to 72 characters) to create the demo users&quot;);
+        }
+        String hash = passwordEncoder.encode(password);
+        User admin = users.save(new User(&quot;admin&quot;, hash, &quot;Demo Admin&quot;, Role.ADMIN));
+        User asha = users.save(new User(&quot;driver1&quot;, hash, &quot;Asha Reddy&quot;, Role.DRIVER));
+        User ravi = users.save(new User(&quot;driver2&quot;, hash, &quot;Ravi Kumar&quot;, Role.DRIVER));
+
+        order(admin, &quot;Meena Sharma&quot;, &quot;Books&quot;, null, OrderStatus.CREATED);
+        order(admin, &quot;John Mathew&quot;, &quot;Laptop&quot;, null, OrderStatus.CREATED);
+        order(admin, &quot;Priya Nair&quot;, &quot;Groceries&quot;, asha, OrderStatus.ASSIGNED);
+        order(admin, &quot;Imran Khan&quot;, &quot;Documents&quot;, asha, OrderStatus.PICKED_UP);
+        order(admin, &quot;Sunita Rao&quot;, &quot;Medicines&quot;, ravi, OrderStatus.ASSIGNED);
+        order(admin, &quot;David Paul&quot;, &quot;Shoes&quot;, ravi, OrderStatus.DELIVERED);
+        log.info(&quot;Demo data created: users admin, driver1, driver2 (password = DEMO_PASSWORD)&quot;);
+    }
+
+    /** Goes through the service, so each sample order also gets a correct history. */
+    private void order(User admin, String customer, String item, User driver, OrderStatus target) {
+        long id = orderService.create(new CreateOrderRequest(customer, &quot;+91 90000 00000&quot;,
+                &quot;TrackFlow Warehouse, Hyderabad&quot;, &quot;Sample address for &quot; + customer, item), admin.getId()).id();
+        if (driver == null) {
+            return;
+        }
+        orderService.assignDriver(id, driver.getId(), admin.getId());
+        for (OrderStatus next : OrderStatus.values()) {
+            if (next.ordinal() &gt; OrderStatus.ASSIGNED.ordinal() &amp;&amp; next.ordinal() &lt;= target.ordinal()) {
+                orderService.updateStatus(id, next, driver.getId());
+            }
+        }
+    }
+}
+</pre></details>
+<details><summary><code>src/test/java/com/trackflow/DemoDataSeederTest.java</code><span>seeder tests</span></summary><pre>package com.trackflow;
+
+import com.trackflow.config.DemoDataSeeder;
+import com.trackflow.service.OrderService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationContext;
+import org.springframework.security.crypto.password.PasswordEncoder;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class DemoDataSeederTest extends IntegrationTest {
+
+    @Autowired private ApplicationContext context;
+    @Autowired private OrderService orderService;
+    @Autowired private PasswordEncoder encoder;
+
+    @Test
+    void seederIsNotActiveOutsideTheLocalProfile() {
+        assertEquals(0, context.getBeanNamesForType(DemoDataSeeder.class).length);
+    }
+
+    @Test
+    void fillsAnEmptyDatabaseOnlyOnce() {
+        history.deleteAllInBatch();
+        orders.deleteAllInBatch();
+        users.deleteAllInBatch();
+        DemoDataSeeder seeder = new DemoDataSeeder(users, orderService, encoder, PASSWORD);
+
+        seeder.run(null);
+        seeder.run(null);
+
+        assertEquals(3, users.count());
+        assertEquals(6, orders.count());
+    }
+}
+</pre></details>
+<pre class="cmd">mvn test</pre>
+<p class="ok">Result: 22 tests passed.</p>
+<p>Then I packaged the app, started it on port 18080 against the real <code>trackflow</code> database, called it over HTTP and stopped it.</p>
+<pre class="cmd">mvn package -DskipTests
+# Git Bash
+SERVER_PORT=18080 java -jar target/trackflow-backend-0.0.1-SNAPSHOT.jar --spring.profiles.active=local</pre>
+
+<p>Checked: the demo data loaded, login worked, counts were correct, a driver saw only their orders, a driver got 403 on an admin path, and an unknown path gave 404.</p></section><section id="s6"><h2>Step 6: Docker and documents</h2>
+<p class="ok">Built and tested on 18 December 2026, after Docker was installed. See <a href="docker-setup.html">docker-setup.html</a>.</p>
+<p>The Dockerfile has two stages: one builds the jar, the second runs it with a smaller Java image as a non-root user.</p>
+<details><summary><code>Dockerfile</code><span>builds the app image</span></summary><pre>FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /app
+COPY pom.xml .
+RUN mvn -B -q dependency:go-offline
+COPY src ./src
+# tests need a MySQL server, so run them before building the image
+RUN mvn -B -q package -DskipTests
+
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+RUN useradd --system --no-create-home trackflow
+COPY --from=build /app/target/*.jar app.jar
+USER trackflow
+EXPOSE 8080
+ENTRYPOINT [&quot;java&quot;, &quot;-jar&quot;, &quot;app.jar&quot;]
+</pre></details>
+<details><summary><code>.dockerignore</code><span>files kept out of the image</span></summary><pre>.env
+target
+.git
+.idea
+.vscode
+*.log
+</pre></details>
+<details><summary><code>docker-compose.yml</code><span>MySQL 8.4 and the backend together</span></summary><pre># Local development only. Reads its values from .env
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: trackflow
+      MYSQL_USER: trackflow
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      # TCP check, so it only passes after the first-time setup has finished
+      test: [&quot;CMD-SHELL&quot;, &quot;mysqladmin ping -h 127.0.0.1 --silent&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  backend:
+    build: .
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-local}
+      DB_URL: jdbc:mysql://mysql:3306/trackflow?useSSL=false&amp;allowPublicKeyRetrieval=true
+      DB_USERNAME: trackflow
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-}
+    ports:
+      - &quot;127.0.0.1:8080:8080&quot;
+
+volumes:
+  mysql-data:
+</pre></details>
+
+<p>I also wrote <a href="README.md">README.md</a> (setup) and <a href="API.md">API.md</a> (all endpoints), then ran a clean build (<code>mvn clean test</code>, 22 passed) and checked that the database password appears only in <code>.env</code>.</p></section><section id="run"><h2>Run and try it yourself</h2>
+<p>In PowerShell, inside <code>trackflow-backend</code>:</p>
+<pre class="cmd">mvn spring-boot:run &quot;-Dspring-boot.run.profiles=local&quot;</pre>
+
+<p class="note">My test run used <code>java -jar</code> (step 5); I did not run this <code>spring-boot:run</code> form.</p>
+<p>In a second PowerShell window. Type the <code>DEMO_PASSWORD</code> value from your <code>.env</code> in the first line.</p>
+<pre class="cmd">$pw = &quot;your DEMO_PASSWORD&quot;
+$login = Invoke-RestMethod http://localhost:8080/api/auth/login -Method Post -ContentType &#x27;application/json&#x27; -Body (@{username=&#x27;admin&#x27;; password=$pw} | ConvertTo-Json)
+$h = @{ Authorization = &quot;Bearer $($login.token)&quot; }
+Invoke-RestMethod http://localhost:8080/api/orders/counts -Headers $h
+(Invoke-RestMethod http://localhost:8080/api/orders -Headers $h).content</pre>
+<div class="scroll"><table><thead><tr><th>Problem</th><th>Likely cause and fix</th></tr></thead><tbody><tr><td>Access denied for user</td><td>Wrong <code>DB_USERNAME</code> or <code>DB_PASSWORD</code> in <code>.env</code></td></tr><tr><td>Communications link failure</td><td>The MySQL80 service is not running</td></tr><tr><td>JWT_SECRET must be at least 32 characters</td><td>Set a longer value</td></tr><tr><td>Port 8080 already in use</td><td>Set <code>$env:SERVER_PORT = '8081'</code> before starting</td></tr><tr><td>Variables are not found</td><td>Start the app from the folder that contains <code>.env</code></td></tr></tbody></table></div>
+</section><section id="limits"><h2>Limits and next steps</h2>
+<ul><li>The app connects to your local MySQL as <code>root</code>. A separate user with fewer rights is safer.</li>
+<li>Tests delete all rows in <code>trackflow_test</code>.</li>
+<li>There is no user management API.</li>
+<li>There is no limit on login attempts, no refresh token and no logout.</li>
+<li>No Git repository has been created yet.</li></ul></section></main></body></html>

@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TrackFlow: Docker setup from start to end</title><style>:root{--bg:#f7f8fa;--card:#fff;--fg:#1c2430;--line:#dde2ea;--code:#f0f3f8;--acc:#1f5fbf}
+@media(prefers-color-scheme:dark){:root{--bg:#12161c;--card:#1a2029;--fg:#e4e9f0;--line:#2c3542;--code:#11161e;--acc:#7fb0ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,Segoe UI,sans-serif}main{max-width:880px;margin:auto;padding:30px 20px 70px}
+section,nav{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 24px;margin:16px 0}h2{font-size:1.3rem;margin-top:0}a{color:var(--acc)}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;font:13px/1.5 Consolas,monospace}code{font-family:Consolas,monospace;font-size:.92em}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}th{background:var(--code)}
+details{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0}summary{cursor:pointer}
+.ok,.warn,.note{border-left:4px solid;background:var(--code);padding:6px 12px}.ok{border-color:#2e9e5b}.warn{border-color:#d08a00}.note{border-color:var(--acc)}</style></head><body><main><h1>TrackFlow: Docker setup from start to end</h1><p>Windows 11, done on 18 December 2026.</p><nav><b>Contents</b><ul><li><a href="#s0">What you get</a></li><li><a href="#s1">1. Check the computer</a></li><li><a href="#s2">2. Install WSL and restart</a></li><li><a href="#s3">3. Install Docker Desktop</a></li><li><a href="#s4">4. Start Docker</a></li><li><a href="#s5">5. Settings in .env</a></li><li><a href="#s6">6. The Docker files</a></li><li><a href="#s7">7. Build and start</a></li><li><a href="#s8">8. Test it</a></li><li><a href="#s9">Everyday commands</a></li><li><a href="#s10">Problems and fixes</a></li><li><a href="#s11">Windows Server (not tested)</a></li><li><a href="#s12">Not covered</a></li></ul></nav><section id="s0"><h2>What you get</h2><p>Two containers started with one command: the TrackFlow backend and its own MySQL 8.4 database.</p>
+<p class="flow"><b>Browser / PowerShell</b> &rarr; <b>localhost:8080</b> &rarr; <b>backend container</b> &rarr; <b>mysql container</b> &rarr; <b>saved volume</b></p>
+<p>The database inside Docker is <b>separate</b> from the MySQL80 service installed on your PC. Changes in one do not appear in the other.</p><div class="scroll"><table><tr><th>Word</th><th>Meaning</th></tr><tr><td>Image</td><td>A packaged program, ready to run</td></tr><tr><td>Container</td><td>A running copy of an image</td></tr><tr><td>Volume</td><td>Storage that stays when a container is removed</td></tr><tr><td>Compose</td><td>Starts several containers together from one file</td></tr><tr><td>WSL 2</td><td>A small Linux system inside Windows, where the containers run</td></tr></table></div>
+</section><section id="s1"><h2>1. Check the computer</h2><pre>winver                      # Windows version
+Get-CimInstance Win32_ComputerSystem | Select-Object HypervisorPresent, TotalPhysicalMemory</pre>
+<p>This PC: Windows 11 Pro, 15.6 GB memory, about 70 GB free, virtualization working. At the start neither Docker nor WSL was installed.</p></section><section id="s2"><h2>2. Install WSL and restart</h2><p>Open <b>PowerShell as Administrator</b> (or click Yes on the permission box):</p><pre>wsl --install --no-distribution</pre>
+<p><b>Restart the PC.</b> Then check:</p><pre>wsl --status</pre>
+<p class="ok">Expected: <code>Default Version: 2</code>.</p>
+<p class="note">Before the restart it said "virtualization is not enabled". The restart fixed that. After it, a line saying WSL1 is not supported remained; it does not matter, because Docker uses WSL 2.</p></section><section id="s3"><h2>3. Install Docker Desktop</h2><pre>winget install --id Docker.DockerDesktop --exact</pre>
+<p>Click <b>Yes</b> on the permission box. The first attempt here failed with exit code 4294967291, and the installer log showed the permission box was cancelled. Running it again worked (Docker Desktop 4.103.0).</p>
+<p class="note">The command actually run here also had <code>--accept-source-agreements --accept-package-agreements --disable-interactivity</code>, and the installer log shows Docker's licence was accepted with <code>--accept-license</code>. Docker Desktop is free for personal use and small businesses; larger companies need a paid plan. <a href="https://www.docker.com/legal/docker-subscription-service-agreement/">Terms</a>.</p></section><section id="s4"><h2>4. Start Docker</h2><p>Open <b>Docker Desktop</b> from the Start menu and wait until the engine is running. Then open a <b>new</b> terminal (restart VS Code if <code>docker</code> is not found) and check:</p><pre>docker --version          # 29.10.2 here
+docker compose version    # v5.8.1 here
+docker run hello-world    # optional check, not run during this setup</pre>
+</section><section id="s5"><h2>5. Settings in .env</h2><p>Compose reads <code>trackflow-backend/.env</code>. Yours already exists. On another computer, copy <code>.env.example</code> to <code>.env</code> and fill it in.</p><div class="scroll"><table><tr><th>Variable</th><th>Used for</th></tr><tr><td><code>DB_PASSWORD</code></td><td>Password of the database user <code>trackflow</code></td></tr><tr><td><code>MYSQL_ROOT_PASSWORD</code></td><td>MySQL root password inside the container</td></tr><tr><td><code>JWT_SECRET</code></td><td>Signs login tokens, at least 32 characters</td></tr><tr><td><code>DEMO_PASSWORD</code></td><td>Password for the demo users, 8 to 72 characters</td></tr></table></div>
+<p class="warn">Never commit or share <code>.env</code>. MySQL saves its passwords on the first start; changing them later needs <code>docker compose down -v</code>, which deletes the database.</p></section><section id="s6"><h2>6. The Docker files</h2><details><summary><code>Dockerfile</code> <span>builds the backend image</span></summary><pre>FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /app
+COPY pom.xml .
+RUN mvn -B -q dependency:go-offline
+COPY src ./src
+# tests need a MySQL server, so run them before building the image
+RUN mvn -B -q package -DskipTests
+
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+RUN useradd --system --no-create-home trackflow
+COPY --from=build /app/target/*.jar app.jar
+USER trackflow
+EXPOSE 8080
+ENTRYPOINT [&quot;java&quot;, &quot;-jar&quot;, &quot;app.jar&quot;]
+</pre></details>
+<details><summary><code>docker-compose.yml</code> <span>the two containers</span></summary><pre># Local development only. Reads its values from .env
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: trackflow
+      MYSQL_USER: trackflow
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      # TCP check, so it only passes after the first-time setup has finished
+      test: [&quot;CMD-SHELL&quot;, &quot;mysqladmin ping -h 127.0.0.1 --silent&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  backend:
+    build: .
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-local}
+      DB_URL: jdbc:mysql://mysql:3306/trackflow?useSSL=false&amp;allowPublicKeyRetrieval=true
+      DB_USERNAME: trackflow
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-}
+    ports:
+      - &quot;127.0.0.1:8080:8080&quot;
+
+volumes:
+  mysql-data:
+</pre></details>
+<details><summary><code>.dockerignore</code> <span>kept out of the image</span></summary><pre>.env
+target
+.git
+.idea
+.vscode
+*.log
+</pre></details>
+<p>The image build <b>skips the tests</b> because they need a database. Run <code>mvn test</code> first.</p></section><section id="s7"><h2>7. Build and start</h2><pre>cd d:\shiva\github-projects\trackflow\trackflow-backend
+docker compose up --build -d</pre>
+<p>The first build takes more than 10 minutes here, mostly downloading. Compose then:</p>
+<ol><li>builds the backend image (573 MB),</li><li>downloads MySQL 8.4 (1.1 GB),</li><li>starts MySQL and waits until it is healthy,</li><li>starts the backend, which creates the tables and demo data.</li></ol><pre>docker compose ps
+docker compose logs backend --tail 25</pre>
+<p class="ok">Success looks like <code>Started TrackflowApplication</code> and <code>Demo data created</code> in the log, and <code>mysql</code> shown as healthy.</p></section><section id="s8"><h2>8. Test it</h2><p>In PowerShell, in the same folder. This reads the demo password from <code>.env</code> without showing it.</p><pre>$pw = ((Get-Content .env | Where-Object { $_ -like &#x27;DEMO_PASSWORD=*&#x27; }) -split &#x27;=&#x27;,2)[1]
+$login = Invoke-RestMethod http://localhost:8080/api/auth/login -Method Post -ContentType &#x27;application/json&#x27; -Body (@{username=&#x27;admin&#x27;; password=$pw} | ConvertTo-Json)
+$h = @{ Authorization = &quot;Bearer $($login.token)&quot; }
+Invoke-RestMethod http://localhost:8080/api/orders/counts -Headers $h</pre>
+<p>Results from the real containers:</p><div class="scroll"><table><tr><th>Check</th><th>Result</th></tr><tr><td>Admin login and order counts</td><td>2 created, 2 assigned, 1 picked up, 1 delivered</td></tr><tr><td>Driver skips a step</td><td>409</td></tr><tr><td>Driver moves to the next step</td><td>PICKED_UP</td></tr><tr><td>Driver calls an admin path</td><td>403</td></tr><tr><td>Request without a token</td><td>401</td></tr><tr><td><code>down</code>, then <code>up</code></td><td>The status change was still saved</td></tr><tr><td>User running the backend</td><td><code>trackflow</code>, not root</td></tr></table></div>
+</section><section id="s9"><h2>Everyday commands</h2><div class="scroll"><table><tr><th>Task</th><th>Command</th></tr><tr><td>Start</td><td><code>docker compose up -d</code></td></tr><tr><td>Stop and remove containers, keep data</td><td><code>docker compose down</code></td></tr><tr><td>After changing code</td><td><code>docker compose up --build -d</code></td></tr><tr><td>Follow the log</td><td><code>docker compose logs -f backend</code></td></tr><tr><td>Show status</td><td><code>docker compose ps</code></td></tr><tr><td>Reset the database (<b>deletes data</b>)</td><td><code>docker compose down -v</code></td></tr></table></div>
+<p>Run them in <code>trackflow-backend</code> with Docker Desktop open. After restarting the PC, run the start command again.</p></section><section id="s10"><h2>Problems and fixes</h2><div class="scroll"><table><tr><th>Problem</th><th>Fix</th></tr><tr><td><code>docker</code> is not recognised</td><td>Close and reopen VS Code or the terminal</td></tr><tr><td>Cannot connect to the Docker daemon</td><td>Open Docker Desktop and wait</td></tr><tr><td>Port 8080 is already allocated</td><td>Stop the other program, such as a <code>mvn spring-boot:run</code> window</td></tr><tr><td>Access denied for user</td><td>The password changed after the first start; see step 5</td></tr><tr><td>Virtualization is not enabled</td><td>Restart; if it stays, turn on virtualization in the BIOS</td></tr><tr><td>Frontend blocked by CORS</td><td>It must run at <code>http://localhost:5173</code></td></tr></table></div>
+</section><section id="s11"><h2>Windows Server (not tested)</h2><p class="warn">Docker Desktop is not supported on Windows Server, and these steps were not run.</p><p>On Server 2022 or 2025, in Administrator PowerShell:</p><pre>wsl --install -d Ubuntu
+Restart-Computer</pre>
+<p>Then in Ubuntu (close and reopen it after the last line):</p><pre>sudo apt update
+sudo apt install -y docker.io docker-compose-v2
+sudo usermod -aG docker $USER</pre>
+<p>The Compose file is for local development. A real server needs its own settings and secrets; a Linux server is the simpler choice.</p></section><section id="s12"><h2>Not covered</h2><ul><li>The React frontend is not in Docker; only the backend and database are.</li><li>There is no HTTPS, backup or production setup.</li></ul></section></main></body></html>
